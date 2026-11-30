@@ -1878,10 +1878,8 @@ async function tryPubQuota() {
   let totalCacheRead = 0;
   let totalCacheWrite = 0;
   let cacheRecords = 0;
-  // Input of the records that report a cache read (cache_tokens present and not null), the hit rate's denominator.
-  // llmgateway sends null for requests it routed to Kiro: Kiro reports only credits, no cache reads, and their input
-  // is an estimate. Counting their input would drag the hit rate down while the numerator stays 0.
-  let cacheInput = 0;
+  // The hit rate's denominator, summed record by record (the rule is in the loop below).
+  let cacheDenom = 0;
 
   for (const row of logs) {
     if (!row || typeof row !== "object") continue;
@@ -1896,21 +1894,24 @@ async function tryPubQuota() {
       || Number(row.cache_write_tokens)
       || Number(row.cache_creation_input_tokens)
       || 0;
-    if (row.cache_tokens != null) {
-      totalCacheRead += Number(row.cache_tokens) || 0;
-      cacheInput += inTok;
+    // Hit rate = cache reads / input, over the records that take part. A record takes part only when it reports a
+    // cache read (cache_tokens not null) and a real prompt_tokens:
+    //   - llmgateway sends cache_tokens null for requests it routed to Kiro: Kiro reports only credits, no cache
+    //     reads, and their input is an estimate. Counting them would drag the rate down while the numerator stays 0.
+    //   - prompt_tokens 0 means only est_prompt_tokens is known; an estimate must not enter the denominator.
+    // Whether prompt_tokens already includes the cache read differs by upstream, and guessing wrong is obvious
+    // (included but added again halves the rate; not included and not added exceeds 100%). Decide per record:
+    // a cache read larger than prompt_tokens means it was recorded separately, so this record's input is prompt + read.
+    const promptTok = Number(row.prompt_tokens) || 0;
+    if (row.cache_tokens != null && promptTok > 0) {
+      const read = Number(row.cache_tokens) || 0;
+      totalCacheRead += read;
+      cacheDenom += read > promptTok ? promptTok + read : promptTok;
       cacheRecords++;
     }
     modelRows.push({ model, requests: 1, inputTokens: inTok, outputTokens: outTok, credits });
   }
 
-  // Hit rate = cache reads / input of the records that report cache reads. Which denominator to use depends on whether the upstream prompt_tokens already includes cache
-  // reads. Both conventions exist, and guessing wrong has an obvious effect:
-  //   already included but added again → hit rate is cut in half (99% shows as 50%)
-  //   not included and not added       → hit rate exceeds 100%
-  // So infer from "whether cache reads exceed input": if they do, the two were recorded separately, so add them.
-  // Only the records that report a cache read take part (see cacheInput).
-  const cacheDenom = totalCacheRead > cacheInput ? cacheInput + totalCacheRead : cacheInput;
   const cache = cacheRecords > 0
     ? {
         records: cacheRecords,
