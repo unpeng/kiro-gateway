@@ -1,5 +1,7 @@
 # Changelog
 
+## 2.0.15 — 2026-11-30
+The cache hit rate on the relay records card no longer counts requests that report no cache read. llmgateway (v2.8.55 and later) sends `cache_tokens: null` for requests it routed to Kiro, because Kiro reports only credits and their input is an estimate; their input used to go into the denominator while the hit count stayed 0, which pulled the rate down. The rate now uses only records with a cache read, and the card hides the rate when none have one. Total input still counts every record. Against an older llmgateway, which sends 0 for Kiro requests, the rate is the same as before.
 ## 2.0.14 — 2026-11-26
 
 The relay page is split into Usage, Connection and Settings tabs, so the numbers are no longer mixed in with the forms. Usage has three cards: today on this machine, the quota, and the relay's own records. The connection and settings forms are the same as before, moved into their tabs.

@@ -1786,6 +1786,10 @@ async function tryPubQuota() {
   let totalCacheRead = 0;
   let totalCacheWrite = 0;
   let cacheRecords = 0;
+  // Input of the records that report a cache read (cache_tokens present and not null), the hit rate's denominator.
+  // llmgateway sends null for requests it routed to Kiro: Kiro reports only credits, no cache reads, and their input
+  // is an estimate. Counting their input would drag the hit rate down while the numerator stays 0.
+  let cacheInput = 0;
 
   for (const row of logs) {
     if (!row || typeof row !== "object") continue;
@@ -1802,17 +1806,19 @@ async function tryPubQuota() {
       || 0;
     if (row.cache_tokens != null) {
       totalCacheRead += Number(row.cache_tokens) || 0;
+      cacheInput += inTok;
       cacheRecords++;
     }
     modelRows.push({ model, requests: 1, inputTokens: inTok, outputTokens: outTok, credits });
   }
 
-  // Hit rate = cache reads / total input. Which denominator to use depends on whether the upstream prompt_tokens already includes cache
+  // Hit rate = cache reads / input of the records that report cache reads. Which denominator to use depends on whether the upstream prompt_tokens already includes cache
   // reads. Both conventions exist, and guessing wrong has an obvious effect:
   //   already included but added again → hit rate is cut in half (99% shows as 50%)
   //   not included and not added       → hit rate exceeds 100%
-  // So infer from "whether cache reads exceed total input": if they do, the two were recorded separately, so add them.
-  const cacheDenom = totalCacheRead > totalInput ? totalInput + totalCacheRead : totalInput;
+  // So infer from "whether cache reads exceed input": if they do, the two were recorded separately, so add them.
+  // Only the records that report a cache read take part (see cacheInput).
+  const cacheDenom = totalCacheRead > cacheInput ? cacheInput + totalCacheRead : cacheInput;
   const cache = cacheRecords > 0
     ? {
         records: cacheRecords,
