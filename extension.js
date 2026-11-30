@@ -569,6 +569,7 @@ const HOST_EN = {
   "，退避 ": ", backing off ",
   " 秒后重试": "s before retry",
   "已手动触发": "Triggered manually",
+  "本窗口待命，由持有网关端口的窗口自动续号": "This window is on standby; the window that holds the gateway port refills",
   "出错: ": "Error: ",
   "，": ", "
 };
@@ -645,6 +646,34 @@ const JSON_KEY_PREFIX = "json_";
 const JSON_REFRESH_SKEW_MS = 5 * 60 * 1000;
 const _jsonRefreshInflight = new Map();
 const _authMemo = new Map();
+// Refresh failures per credential id: { refreshToken, fails, until, fatal, message }. Without this every request and
+// every sweep ran the whole refresh chain again (social: up to 5 regions x 20s, plus the TLS retries), so one dead
+// credential could hold a request for minutes and hammer the auth endpoints. A failure blocks refreshing until
+// `until` (30s, doubling, at most 10 minutes). invalid_grant is final: no refresh until the refreshToken changes,
+// i.e. the user imports the credential again. Kept in memory only, per window.
+const JSON_REFRESH_BACKOFF_BASE_MS = 30 * 1000;
+const JSON_REFRESH_BACKOFF_MAX_MS = 10 * 60 * 1000;
+const _jsonRefreshFail = new Map();
+function jsonRefreshBlocked(id, cred) {
+  const f = _jsonRefreshFail.get(id);
+  if (!f) return null;
+  if (f.refreshToken !== String((cred && cred.refreshToken) || "")) {
+    _jsonRefreshFail.delete(id); // the credential was replaced; judge it again
+    return null;
+  }
+  return f.fatal || Date.now() < f.until ? f : null;
+}
+function noteJsonRefreshFailure(id, cred, e) {
+  const message = String((e && e.message) || e || "refresh failed").slice(0, 200);
+  const body = String((e && e.body) || "") + " " + message;
+  const prev = _jsonRefreshFail.get(id);
+  const refreshToken = String((cred && cred.refreshToken) || "");
+  const fails = prev && prev.refreshToken === refreshToken ? prev.fails + 1 : 1;
+  const wait = Math.min(JSON_REFRESH_BACKOFF_MAX_MS, JSON_REFRESH_BACKOFF_BASE_MS * 2 ** Math.min(fails - 1, 20));
+  const entry = { refreshToken, fails, until: Date.now() + wait, fatal: /invalid_grant/i.test(body), message };
+  _jsonRefreshFail.set(id, entry);
+  return entry;
+}
 
 function isJsonKey(key) {
   return String(key || "").startsWith(JSON_KEY_PREFIX);
@@ -1006,6 +1035,8 @@ async function refreshSocialCred(cred) {
       }, { refreshToken: cred.refreshToken }, 20000);
       if (res.statusCode < 200 || res.statusCode >= 300) {
         lastErr = new Error("HTTP " + res.statusCode + ": " + String(res.body || "").slice(0, 180));
+        lastErr.status = res.statusCode;
+        lastErr.body = res.body || "";
         continue;
       }
       const data = JSON.parse(res.body || "{}");
@@ -1105,22 +1136,39 @@ async function resolveAuth(key) {
     if (!cred || !cred.refreshToken) throw new Error("JSON 凭证不存在或缺少 refreshToken");
     const still = peekFreshAuth(k);
     if (still && still.token) return attachProfileArn(k, still);
+    // Refresh token that already failed: inside the backoff window (or for good, when it was rejected outright) do not
+    // send the refresh chain again. Keep using the original accessToken while it has not expired.
+    const failed = jsonRefreshBlocked(k, cred);
+    if (failed) {
+      if (cred.accessToken && Number(cred.expiresAt) > Date.now()) {
+        const auth = authFromCred(cred, k);
+        _authMemo.set(k, auth);
+        return attachProfileArn(k, auth);
+      }
+      throw new Error(failed.fatal
+        ? "JSON 凭证的 refreshToken 已被拒绝，请更新凭证: " + failed.message
+        : "JSON 凭证刷新失败，" + Math.ceil((failed.until - Date.now()) / 1000) + " 秒后再试: " + failed.message);
+    }
     log("[JSON] 刷新凭证 " + displayJsonKey(k) + " method=" + (cred.authMethod || "social"));
     const isIdc = cred.authMethod === "idc" || !!(cred.clientId && cred.clientSecret);
     let next;
     try {
       next = isIdc ? await refreshIdcCred(cred) : await refreshSocialCred(cred);
     } catch (e) {
+      const f = noteJsonRefreshFailure(k, cred, e);
+      log("[JSON] 刷新失败 " + displayJsonKey(k) + ": " + f.message
+        + (f.fatal ? "（refreshToken 被拒绝，更新凭证前不再刷新）" : "（" + Math.round((f.until - Date.now()) / 1000) + " 秒内不再刷新）"));
       // Refresh 5 minutes early. If this step fails, the original accessToken often has not expired yet,
       // and the usage query should not fail the whole call with "credential refresh failed".
       if (cred.accessToken && Number(cred.expiresAt) > Date.now()) {
-        log("[JSON] 刷新失败，accessToken 尚未过期，先继续用: " + (e && e.message ? e.message : e));
+        log("[JSON] accessToken 尚未过期，先继续用");
         const auth = authFromCred(cred, k);
         _authMemo.set(k, auth);
         return attachProfileArn(k, auth);
       }
       throw e;
     }
+    _jsonRefreshFail.delete(k);
     const saved = await upsertJsonCred(k, { ...cred, ...next });
     const auth = authFromCred(saved, k);
     _authMemo.set(k, auth);
@@ -2616,9 +2664,12 @@ function resetKeyHealth() {
   // Clear the memory of "bad accounts just deleted" as well. Reset means every verdict is overturned. If this memory stays, and the user
   // tries to take that account back, the pool treats it as a duplicate and blocks it.
   _deadKeyAt.clear();
+  // JSON credential refresh backoff is a verdict too: after a reset they may refresh again right away.
+  _jsonRefreshFail.clear();
   saveKeyHealthSoon();
-  // Run a sweep right after the reset, so the panel's "not checked" gets a conclusion quickly.
-  healthSweepOnce().catch(() => {});
+  // Run a sweep right after the reset, so the panel's "not checked" gets a conclusion quickly. It is the user's own
+  // action, so it runs even in a window that stands by.
+  healthSweepOnce({ manual: true }).catch(() => {});
 }
 // Whether a key can be used right now: not while cooling down, and not if it is invalid, quota-exhausted, or suspended.
 // "Unknown" still counts as usable — not having been probed does not mean it is bad.
@@ -4476,6 +4527,7 @@ class ProxyServer {
       _staleWarned.clear();
       _yieldNoticeShown = false;
       this.yieldAsks = 0;
+      onPortOwnershipChanged(this);
       if (panelProvider) panelProvider.pushState();
     });
   }
@@ -4564,6 +4616,7 @@ class ProxyServer {
     try { srv.close(); } catch {}
     try { if (srv.closeIdleConnections) srv.closeIdleConnections(); } catch {}
     noticeYielded(newer);
+    onPortOwnershipChanged(this);
     if (panelProvider) panelProvider.pushState();
     // If the asker never binds, this copy gets the port back on the next retry.
     this._scheduleRetry();
@@ -4681,6 +4734,19 @@ function gatewayRuntimeState() {
   if (states.every((s) => s === "listening")) return "running";
   if (states.includes("standby")) return "standby";
   return "starting";
+}
+// Whether this window serves the gateway, judged by the KRS (data plane) port. Background work that talks to the
+// accounts (health sweep, real liveness probe, automatic refill, and the JSON token refreshes they trigger) runs only
+// here: every window sees the same accounts, and a standing-by window repeating it only doubles the traffic and the cost.
+function holdsGatewayPort() {
+  return !!(krsServer && krsServer.state === "listening");
+}
+// Called when the KRS listener starts or stops holding its port (bound, taken over, yielded).
+function onPortOwnershipChanged(srv) {
+  if (!srv || srv !== krsServer) return;
+  syncHealthSweep();
+  syncLivenessScheduler();
+  syncRenewLoop();
 }
 // The panel needs to show which port the problem is on, so report one copy per plane.
 function gatewayPlaneStates() {
@@ -5594,9 +5660,11 @@ function keysDueForProbe() {
     })
     .slice(0, HEALTH_SWEEP_MAX_KEYS);
 }
-async function healthSweepOnce() {
+async function healthSweepOnce({ manual = false } = {}) {
   // Relay mode has no notion of multiple accounts. When the gateway is off, there is also no need to worry about Kiro's official service on its behalf.
   if (_healthSweeping || isRelayMode() || !isEnabled()) return;
+  // Background sweeps run only in the window that holds the port (see holdsGatewayPort).
+  if (!manual && !holdsGatewayPort()) return;
   if (getApiKeys().length < 1) return;
   _healthSweeping = true;
   try {
@@ -5630,7 +5698,7 @@ function stopHealthSweep() {
 }
 // After the mode, the switch, or the keys change, decide again whether the sweep should run.
 function syncHealthSweep() {
-  if (!isRelayMode() && isEnabled() && getApiKeys().length) startHealthSweep();
+  if (!isRelayMode() && isEnabled() && getApiKeys().length && holdsGatewayPort()) startHealthSweep();
   else stopHealthSweep();
 }
 
@@ -5865,6 +5933,8 @@ async function runLivenessScan({ manual = false } = {}) {
   }
   // Relay mode has no notion of multiple accounts. When the gateway is off, there is also no need to worry about Kiro's official service on its behalf.
   if (!manual && (isRelayMode() || !isEnabled())) return { skipped: true };
+  // Scheduled scans run only in the window that holds the port; a manual scan is the user's call.
+  if (!manual && !holdsGatewayPort()) return { skipped: true };
   _livenessState.running = true;
   const counts = { ok: 0, suspended: 0, overage_exceeded: 0, invalid: 0, quota: 0, network: 0, unknown: 0, skipped: 0 };
   const okKeys = [];
@@ -5953,7 +6023,8 @@ function startLivenessScheduler() {
 }
 // After the switch, the interval, the mode, or the keys change, decide again whether the liveness probe should run.
 function syncLivenessScheduler() {
-  if (getLivenessCheckEnabled() && !isRelayMode() && isEnabled() && getApiKeys().length) {
+  // Each real probe costs a generate request, and a standing-by window would probe the same shared accounts again.
+  if (getLivenessCheckEnabled() && !isRelayMode() && isEnabled() && getApiKeys().length && holdsGatewayPort()) {
     startLivenessScheduler();
   } else {
     stopLivenessScheduler();
@@ -6659,6 +6730,9 @@ async function renewTick() {
     setRenewPhase("off");
     return;
   }
+  // The account list is shared by every window; only the one that holds the port refills it on its own.
+  // "Refill now" (force) is the user's call and still runs here.
+  if (!force && !holdsGatewayPort()) return;
   if (!force) {
     const phase = computeRenewPhase(p);
     if (phase === "idle") {
@@ -6702,7 +6776,13 @@ function stopRenewLoop() {
 function syncRenewLoop() {
   const p = getRenewPrefs();
   if (p.enabled && p.apiUrl) {
-    startRenewLoop();
+    if (holdsGatewayPort()) {
+      startRenewLoop();
+    } else {
+      // Standing by: the window that holds the port refills. This one starts again when it takes the port over.
+      stopRenewLoop();
+      _renew.lastMessage = "本窗口待命，由持有网关端口的窗口自动续号";
+    }
   } else {
     stopRenewLoop();
     setRenewPhase("off");
