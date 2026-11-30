@@ -532,6 +532,7 @@ const HOST_EN = {
   " 个待导入的 key": " keys that were waiting to be imported",
   "已重置全部账号状态": "Account status reset",
   "打开链接失败: ": "Could not open the link: ",
+  "只能打开 http/https 链接": "Only http/https links can be opened",
   "统计已清零": "Stats reset",
   "已复制日志到剪贴板": "Copied the log",
   "官方 ksk_ 密钥直连 Kiro 服务": "Official ksk_ keys, straight to Kiro",
@@ -6892,7 +6893,7 @@ async function importRenewTestKeys(indices) {
   // the row that was clicked in the list. The index corresponds to _renewLastTest.items; a mask cannot tell which one it is.
   const picked = Array.isArray(indices) && indices.length
     ? indices
-        .map((i) => ({ it: _renewLastTest.items[Number(i)], idx: Number(i) }))
+        .map((i) => ({ it: _renewLastTest.items[msgIndex(i)], idx: msgIndex(i) }))
         .filter((x) => x.it)
     : _renewLastTest.items.map((it, idx) => ({ it, idx }));
   if (!picked.length) {
@@ -7045,6 +7046,58 @@ async function switchModeTo(mode) {
   panelProvider && panelProvider.pushState();
   await vscode.commands.executeCommand("workbench.action.reloadWindow");
   return next;
+}
+
+// Check one field of the panel's relay draft before it is written to settings. Returns { value } when it may be
+// saved, or null when it is not valid and must be left out. The enums match package.json.
+const RELAY_ENUMS = {
+  thinking: ["auto", "enabled", "disabled"],
+  effortMode: ["auto", "modelVariant", "thinkingBudget", "off"],
+  promptCaching: ["auto", "all", "off"],
+};
+const RELAY_EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"];
+// Indexes from the panel are numbers it got from our own state. Anything else (null, "0x1", 1.5) would coerce to a
+// real row through Number() and act on the wrong key, so it counts as no index at all.
+function msgIndex(v) {
+  return typeof v === "number" && Number.isInteger(v) ? v : -1;
+}
+const isPlainObject = (v) => !!v && typeof v === "object" && !Array.isArray(v);
+function validateRelayField(field, v) {
+  if (RELAY_ENUMS[field]) {
+    return typeof v === "string" && RELAY_ENUMS[field].includes(v) ? { value: v } : null;
+  }
+  if (field === "effortBudgets") {
+    if (!isPlainObject(v)) return null;
+    // Unknown levels and non-positive numbers are dropped; a level left out falls back to its default budget.
+    const out = {};
+    for (const level of RELAY_EFFORT_LEVELS) {
+      const n = Number(v[level]);
+      if (v[level] !== "" && v[level] != null && Number.isFinite(n) && n > 0) out[level] = Math.round(n);
+    }
+    return { value: out };
+  }
+  if (field === "modelMapping") {
+    if (!isPlainObject(v)) return null;
+    const out = {};
+    for (const [from, to] of Object.entries(v)) {
+      const k = String(from).trim();
+      if (k && typeof to === "string" && to.trim()) out[k] = to.trim();
+    }
+    return { value: out };
+  }
+  if (field === "baseUrl") {
+    const s = String(v == null ? "" : v).trim();
+    if (!s) return { value: "" };
+    let u;
+    try { u = new URL(s); } catch { return null; }
+    if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+    const local = u.hostname === "localhost" || u.hostname === "127.0.0.1" || u.hostname === "[::1]";
+    return { value: s, plainHttp: u.protocol === "http:" && !local };
+  }
+  if (field === "apiKey") return { value: String(v || "").trim() };
+  if (field === "maxTokens" || field === "thinkingBudget") return { value: Number(v) || 0 };
+  if (field === "interceptIntentClassifier") return { value: !!v };
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -7324,20 +7377,37 @@ class ControlPanelProvider {
           promptCaching: "relayPromptCaching",
         };
         let credsChanged = false;
+        let plainHttp = false;
+        const rejected = [];
         for (const [field, confKey] of Object.entries(FIELDS)) {
           if (!(field in patch)) continue;
-          let v = patch[field];
-          if (field === "baseUrl" || field === "apiKey") v = String(v || "").trim();
-          if (field === "maxTokens" || field === "thinkingBudget") v = Number(v) || 0;
-          if (field === "interceptIntentClassifier") v = !!v;
+          const checked = validateRelayField(field, patch[field]);
+          if (!checked) { rejected.push(field); continue; }
+          const v = checked.value;
+          if (checked.plainHttp) plainHttp = true;
           if ((field === "baseUrl" || field === "apiKey") && v !== get(confKey, "")) credsChanged = true;
           await set(confKey, v);
         }
+        if (rejected.length) log("!! 中转站配置里不合法的字段未保存: " + rejected.join(", "));
         if (credsChanged) relay.invalidateRelayCaches();
         // In relay mode, changing the address or the Key changes the "are the credentials complete" conclusion, and the endpoints have to be taken over again.
         if (isRelayMode()) await applyState({ silent: true });
         this.pushState();
-        this.post({ type: "toast", message: "中转站配置已保存" });
+        let saved = localized("中转站配置已保存", "Relay settings saved");
+        if (rejected.includes("baseUrl")) {
+          saved += localized("（中转站地址需要以 http:// 或 https:// 开头，未保存）",
+            " (the relay address must start with http:// or https://; it was not saved)");
+        }
+        const otherRejected = rejected.filter((f) => f !== "baseUrl");
+        if (otherRejected.length) {
+          saved += localized("（已忽略不合法的字段: " + otherRejected.join(", ") + "）",
+            " (invalid fields ignored: " + otherRejected.join(", ") + ")");
+        }
+        if (plainHttp) {
+          saved += localized("。注意：地址是明文 http，API Key 与对话内容不加密传输",
+            ". Note: the address is plain http, so the API key and conversations travel unencrypted");
+        }
+        this.post({ type: "toast", message: saved });
         break;
       }
       case "testRelay": {
@@ -7439,7 +7509,7 @@ class ControlPanelProvider {
       }
       case "deleteKey": {
         const list = getApiKeys();
-        const i = Number(msg.index);
+        const i = msgIndex(msg.index);
         if (i >= 0 && i < list.length) {
           const [gone] = list.splice(i, 1);
           await setApiKeys(list);
@@ -7457,7 +7527,7 @@ class ControlPanelProvider {
         // require a reload (mirroring the single delete-of-active flow).
         const list = getApiKeys();
         const valid = (Array.isArray(msg.indices) ? msg.indices : [])
-          .map((n) => Number(n))
+          .map(msgIndex)
           .filter((i) => Number.isInteger(i) && i >= 0 && i < list.length);
         if (valid.length === 0) {
           this.post({ type: "error", message: "删除失败: 没有选中的密钥" });
@@ -7490,7 +7560,7 @@ class ControlPanelProvider {
         // a-modal spinner + reload prompt, so applyState runs silent to avoid a
         // duplicate native VS Code dialog.
         const list = getApiKeys();
-        const i = Number(msg.index);
+        const i = msgIndex(msg.index);
         if (i >= 0 && i < list.length) {
           const [gone] = list.splice(i, 1);
           await setApiKeys(list);
@@ -7510,7 +7580,7 @@ class ControlPanelProvider {
       }
       case "selectKey": {
         const list = getApiKeys();
-        const i = Number(msg.index);
+        const i = msgIndex(msg.index);
         if (i >= 0 && i < list.length) {
           await set("activeApiKey", list[i]);
           // silent: switching keys does not touch the port or the enabled state. The local endpoint does not change, so there is no need to urge a reload.
@@ -7528,7 +7598,7 @@ class ControlPanelProvider {
       }
       case "copyKey": {
         const list = getApiKeys();
-        const i = Number(msg.index);
+        const i = msgIndex(msg.index);
         if (i >= 0 && i < list.length) {
           try {
             await vscode.env.clipboard.writeText(exportKeyText(list[i]));
@@ -7546,7 +7616,7 @@ class ControlPanelProvider {
         // native save dialog, one key per line.
         const list = getApiKeys();
         const picked = (Array.isArray(msg.indices) ? msg.indices : [])
-          .map((n) => Number(n))
+          .map(msgIndex)
           .filter((i) => Number.isInteger(i) && i >= 0 && i < list.length)
           .map((i) => list[i]);
         if (picked.length === 0) {
@@ -7624,7 +7694,7 @@ class ControlPanelProvider {
         });
         break;
       case "test": {
-        const i = Number(msg.index);
+        const i = msgIndex(msg.index);
         const keys = getApiKeys();
         const key = i >= 0 && i < keys.length ? keys[i] : getApiKey();
         this.post({ type: "testing", index: i });
@@ -7775,9 +7845,9 @@ class ControlPanelProvider {
         const keys = getApiKeys();
         let targets;
         if (Array.isArray(msg.indices)) {
-          targets = msg.indices.map(Number).filter((i) => Number.isInteger(i) && i >= 0 && i < keys.length);
+          targets = msg.indices.map(msgIndex).filter((i) => Number.isInteger(i) && i >= 0 && i < keys.length);
         } else {
-          const i = Number(msg.index);
+          const i = msgIndex(msg.index);
           targets = i >= 0 && i < keys.length ? [i] : keys.map((_, idx) => idx);
         }
         // force is carried only by "sync account info" on a row's right-click menu: the user is pointing at some account and asking for a review,
@@ -7790,7 +7860,15 @@ class ControlPanelProvider {
         await vscode.commands.executeCommand("workbench.action.reloadWindow");
         break;
       case "openExternal": {
-        try { await vscode.env.openExternal(vscode.Uri.parse(String(msg.url || REPO_URL))); }
+        // Only web links. The URL can come from relay-supplied data (usage page links), and openExternal would
+        // also run command:, file: or vscode: URIs.
+        const target = String(msg.url || REPO_URL);
+        if (!/^https?:\/\//i.test(target)) {
+          log("!! 拒绝打开非 http(s) 链接: " + target.slice(0, 120));
+          this.post({ type: "error", message: "只能打开 http/https 链接" });
+          break;
+        }
+        try { await vscode.env.openExternal(vscode.Uri.parse(target)); }
         catch (e) { this.post({ type: "error", message: "打开链接失败: " + (e?.message || e) }); }
         break;
       }
@@ -7836,10 +7914,12 @@ class ControlPanelProvider {
     });
     const csp =
       '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; '
-      + "img-src " + webview.cspSource + " https: data:; "
+      // The panel shows only its own bundled logo, and the Vue runtime build needs no eval / new Function, so no
+      // remote images and no 'unsafe-eval'. 'unsafe-inline' stays for the language boot script below.
+      + "img-src " + webview.cspSource + " data:; "
       + "style-src " + webview.cspSource + " 'unsafe-inline'; "
       + "font-src " + webview.cspSource + " data:; "
-      + "script-src " + webview.cspSource + " 'unsafe-inline' 'unsafe-eval';\">";
+      + "script-src " + webview.cspSource + " 'unsafe-inline';\">";
     const boot = "<script>globalThis.__KK_LANG=" + JSON.stringify(uiLocale()) + ";</script>";
     html = html.replace(/<head>/i, "<head>\n    " + boot + "\n    " + csp);
     return html;
@@ -8277,6 +8357,15 @@ function deactivate() {
   // after deactivation, a side effect that should not happen.
   if (_statsPushTimer) { clearTimeout(_statsPushTimer); _statsPushTimer = null; }
   if (_activeSyncTimer) { clearTimeout(_activeSyncTimer); _activeSyncTimer = null; _activeSyncWant = ""; }
+  // Account health still inside its debounce window is written now, the same as the stats above.
+  if (_keyHealthSaveTimer) {
+    clearTimeout(_keyHealthSaveTimer);
+    _keyHealthSaveTimer = null;
+    try { saveKeyHealth(); } catch {}
+  }
+  // A pending automatic delete would rewrite the key list after deactivation. Drop it; the account keeps its dead
+  // verdict and is deleted after the next activation judges it again.
+  if (_dropTimer) { clearTimeout(_dropTimer); _dropTimer = null; _dropQueue.clear(); }
 }
 
 module.exports = { activate, deactivate };
