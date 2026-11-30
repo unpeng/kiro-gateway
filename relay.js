@@ -174,9 +174,19 @@ function destroyFreeSockets(agent) {
   }
 }
 
-function requestUpstream(method, urlStr, headers, body, timeoutMs = UPSTREAM_TIMEOUT_MS, attempt = 0) {
+// Generation requests wait at most this long for the upstream response headers (same as the gateway's data plane).
+// The 30-minute socket idle timeout above still covers a stream that stalls after it has started.
+const FIRST_BYTE_TIMEOUT_MS = 120 * 1000;
+
+// ctl (optional) lets the caller cancel: requestUpstream keeps the in-flight request in ctl.req, and once
+// ctl.aborted is set no new attempt starts. ctl.firstByteMs arms the response-header timeout.
+function requestUpstream(method, urlStr, headers, body, timeoutMs = UPSTREAM_TIMEOUT_MS, attempt = 0, ctl = null) {
   const n = Number(attempt) || 0;
   return new Promise((resolve, reject) => {
+    if (ctl && ctl.aborted) {
+      reject(new Error("客户端已断开"));
+      return;
+    }
     let url;
     try {
       url = new URL(String(urlStr || "").trim());
@@ -206,19 +216,32 @@ function requestUpstream(method, urlStr, headers, body, timeoutMs = UPSTREAM_TIM
         family: 4,
         agent,
       },
-      (res) => resolve({ statusCode: res.statusCode || 0, headers: res.headers, body: res })
+      (res) => {
+        if (firstByteTimer) clearTimeout(firstByteTimer);
+        resolve({ statusCode: res.statusCode || 0, headers: res.headers, body: res });
+      }
     );
+    let firstByteTimer = null;
+    if (ctl) {
+      ctl.req = req;
+      if (ctl.firstByteMs > 0) {
+        firstByteTimer = setTimeout(() => {
+          req.destroy(new Error("中转站 " + Math.round(ctl.firstByteMs / 1000) + " 秒内没有返回响应"));
+        }, ctl.firstByteMs);
+      }
+    }
     // Retry only when TLS has not been established yet. The body never reached the
     // relay, so this is the same request, same URL, same headers. Timeouts and
     // post-handshake disconnects are not resent.
     const fail = (e) => {
+      if (firstByteTimer) clearTimeout(firstByteTimer);
       const msg = e && e.message ? e.message : String(e || "");
-      if (n < RELAY_TLS_RETRY_MAX && RELAY_TLS_FAIL_RE.test(msg)) {
+      if (n < RELAY_TLS_RETRY_MAX && RELAY_TLS_FAIL_RE.test(msg) && !(ctl && ctl.aborted)) {
         destroyFreeSockets(agent);
         const waitMs = 1000 * (n + 1);
         log("中转站 TLS 握手未完成，" + waitMs + "ms 后原请求重发（第 " + (n + 1) + "/" + RELAY_TLS_RETRY_MAX + " 次，不换地址、不改请求）");
         setTimeout(() => {
-          requestUpstream(method, urlStr, headers, body, timeoutMs, n + 1).then(resolve, reject);
+          requestUpstream(method, urlStr, headers, body, timeoutMs, n + 1, ctl).then(resolve, reject);
         }, waitMs);
         return;
       }
@@ -245,6 +268,8 @@ function readBody(stream) {
     });
     stream.on("end", () => resolve(data));
     stream.on("error", reject);
+    // A destroyed stream (caller cancelled, connection dropped) emits close without end; settle with what arrived.
+    stream.on("close", () => resolve(data));
   });
 }
 
@@ -1293,6 +1318,9 @@ function writeSetupMessage(res, convId, msg) {
   res.end();
 }
 
+// Upper bound for a KRS request body, same as the gateway. A conversation larger than this is refused with 413.
+const KRS_BODY_CAP = 64 * 1024 * 1024;
+
 function makeRelayKrsHandler() {
   return function handle(req, res) {
     const urlRaw = req.url || "/";
@@ -1300,9 +1328,34 @@ function makeRelayKrsHandler() {
 
     const method = req.method || "GET";
     const chunks = [];
-    req.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+    let received = 0;
+    let tooLarge = false;
+    req.on("data", (c) => {
+      if (tooLarge) return;
+      const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
+      received += buf.length;
+      if (received > KRS_BODY_CAP) {
+        tooLarge = true;
+        chunks.length = 0;
+        log("!! [中转站/KRS] 请求体超过 " + (KRS_BODY_CAP >> 20) + "MB，已拒绝: " + method + " " + urlRaw.split("?")[0]);
+        // Stop reading: answer 413 and close the connection instead of draining the rest of the upload.
+        try {
+          res.writeHead(413, {
+            "Content-Type": "application/json",
+            "x-amzn-errortype": "ValidationException",
+            Connection: "close",
+          });
+          res.end(JSON.stringify({ __type: "ValidationException", message: "Request body exceeds " + (KRS_BODY_CAP >> 20) + "MB" }));
+        } catch {}
+        res.on("finish", () => { try { req.destroy(); } catch {} });
+        try { req.pause(); } catch {}
+        return;
+      }
+      chunks.push(buf);
+    });
     req.on("error", (e) => log("!! [中转站/KRS] 读取请求失败: " + (e?.message || e)));
     req.on("end", async () => {
+      if (tooLarge) return;
       let bodyBuf = Buffer.concat(chunks);
       const urlPath = urlRaw.split("?")[0];
       try {
@@ -1483,13 +1536,31 @@ async function handleGenerate(req, res, bodyBuf) {
   log("-> [中转站/KRS] " + upstreamModel + " (kiro=" + kiroModel
     + (effort ? ", 档位=" + effort : "") + ") conv=" + convId);
 
-  let upstream;
+  // Kiro may drop the connection (Stop, window reload) while the upstream has not answered yet. pumpStream only
+  // listens for that once the stream starts, so watch from here and cut the upstream request, or it keeps generating
+  // and charging.
+  const ctl = { req: null, aborted: false, firstByteMs: FIRST_BYTE_TIMEOUT_MS };
+  let upstream = null;
+  const clientGone = () => ctl.aborted || res.destroyed || res.writableEnded;
+  const onEarlyClose = () => {
+    if (res.writableEnded) return;
+    ctl.aborted = true;
+    try { if (ctl.req) ctl.req.destroy(); } catch {}
+    try { if (upstream && upstream.body) upstream.body.destroy(); } catch {}
+  };
+  res.on("close", onEarlyClose);
+
   try {
-    upstream = await requestUpstream("POST", targetUrl, headers, payload);
+    upstream = await requestUpstream("POST", targetUrl, headers, payload, UPSTREAM_TIMEOUT_MS, 0, ctl);
   } catch (e) {
     const msg = e?.message || String(e);
-    log("!! [中转站/KRS] 连接失败: " + msg);
+    res.removeListener("close", onEarlyClose);
     endOnce(false);
+    if (clientGone()) {
+      log("[中转站/KRS] 客户端在上游响应前断开，已取消上游请求 conv=" + convId);
+      return;
+    }
+    log("!! [中转站/KRS] 连接失败: " + msg);
     // Explain the error as an assistant reply; that is more useful than a red 500.
     beginEventStream(res);
     writeEvent(res, { messageMetadataEvent: { conversationId: convId } });
@@ -1503,9 +1574,12 @@ async function handleGenerate(req, res, bodyBuf) {
   }
 
   if (upstream.statusCode < 200 || upstream.statusCode >= 300) {
-    const errText = await readBody(upstream.body);
+    let errText = "";
+    try { errText = await readBody(upstream.body); } catch (e) { errText = e?.message || String(e); }
+    res.removeListener("close", onEarlyClose);
     log("!! [中转站/KRS] 上游 HTTP " + upstream.statusCode + ": " + errText.slice(0, 300));
     endOnce(false);
+    if (clientGone()) return;
     beginEventStream(res);
     writeEvent(res, { messageMetadataEvent: { conversationId: convId } });
     writeEvent(res, {
@@ -1520,6 +1594,14 @@ async function handleGenerate(req, res, bodyBuf) {
     return;
   }
 
+  res.removeListener("close", onEarlyClose);
+  if (clientGone()) {
+    // The client left between the response headers and here; pumpStream would never see its close event.
+    try { upstream.body.destroy(); } catch {}
+    log("[中转站/KRS] 客户端在上游响应前断开，已关闭上游连接 conv=" + convId);
+    endOnce(false);
+    return;
+  }
   beginEventStream(res);
   await pumpStream(res, upstream.body, convId, upstreamModel, endOnce, payload.length);
 }
@@ -1596,6 +1678,16 @@ function pumpStream(res, body, convId, modelId, endOnce, inBytes) {
     });
     body.on("error", (e) => {
       log("!! [中转站/KRS] 上游流中断: " + (e?.message || e));
+      done(false);
+    });
+    // Some disconnects end the stream with aborted/close and no error; without these done would never run, and
+    // neither stats.settle nor res.end would happen. done runs once, so the normal end -> close order is harmless.
+    body.on("aborted", () => {
+      if (!finished) log("!! [中转站/KRS] 上游连接中途断开");
+      done(false);
+    });
+    body.on("close", () => {
+      if (!finished) log("!! [中转站/KRS] 上游流未正常结束即关闭");
       done(false);
     });
   });
