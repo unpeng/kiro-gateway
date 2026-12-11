@@ -1078,6 +1078,13 @@ class AnthropicStreamConverter {
         // (including cache read/write) in message_start, and at message_delta only
         // adds an output_tokens. Trusting only the current event drops the cache portion, and the input token count comes out too small.
         const inTokens = this.usage.inputTokens + this.usage.cacheReadTokens + this.usage.cacheCreationTokens;
+        // The relay gave no percentage: work it out from the merged usage. Some upstreams (Zhipu's /v1/messages, behind llmgateway
+        // before v2.8.117 and behind other relays) report 0 at message_start and the real usage only here, so the message_start
+        // estimate never fires, Kiro's context circle stays where it was, and Kiro's auto-compaction (it only runs when it has a
+        // percentage) never starts. A value equal to the one already sent is not sent again.
+        if (!(typeof relayPct === "number" && relayPct >= 0)) {
+          out.push(...this.emitContextPct(contextUsagePercent(inTokens, this.modelId)));
+        }
         out.push({
           metadataEvent: {
             type: "token_usage",
