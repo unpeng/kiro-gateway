@@ -1,4 +1,6 @@
 # Changelog
+## 2.0.18 — 2026-12-11
+Each relay request now carries Kiro's conversation id in an `x-session-id` header (left out when the request has none or the id is longer than 64 characters). A relay that groups requests by conversation, such as llmgateway's session-sticky seat scheduling and its per-conversation logs, could not tell conversations apart before: the plugin sent only `x-client`. Nothing changes for a relay that ignores the header.
 ## 2.0.17 — 2026-12-11
 Kiro's context circle and auto-compaction now follow relays that report token usage only at the end of the stream. Zhipu's Anthropic-compatible endpoint (and other relays in front of it) sends `0` input tokens at `message_start` and the real usage, cache reads included, only in the last `message_delta`. The percentage was worked out only at `message_start` and otherwise taken from the relay's own `contextUsagePercentage`, so for these models no percentage ever reached Kiro: the circle stayed put and a long conversation was never compacted until the upstream refused it. When the relay sends no percentage, it is now worked out from the usage in `message_delta` (input plus cache reads and writes, over the model's context window from `/v1/models`, 200K if the relay does not list one); a value the relay sends still wins, and an identical value is not sent twice.
 ## 2.0.16 — 2026-11-30
