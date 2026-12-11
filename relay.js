@@ -1536,6 +1536,9 @@ async function handleGenerate(req, res, bodyBuf) {
     "anthropic-version": "2023-06-01",
     accept: "text/event-stream",
     "x-client": "kiro-gateway/" + host.version(),
+    // Kiro's own conversation id, so the relay can tell conversations apart (session stickiness, per-conversation logs).
+    // Omitted when the request carried none; the gateway accepts ids of at most 64 characters.
+    ...(convId && convId !== "unknown" && convId.length <= 64 ? { "x-session-id": convId } : {}),
     // A relay that supports it appends this request's charge to the end of the stream (gateway_usage).
     "x-gateway-usage": "v1",
   };
