@@ -1285,11 +1285,18 @@ async function buildCpsModelList() {
   return result;
 }
 
+// The ARN of the fake profile handed out by the relay CPS. Kiro selects it when it is the only profile and
+// persists it to <globalStorage>/kiro.kiroagent/profile.json, then replays it to whatever CPS is configured. Once the
+// gateway is off that is the real AWS endpoint, which rejects the ARN (400 ValidationException) on GetUsageLimits,
+// MCP tools/list and generation requests alike. The host therefore removes the file again whenever the relay stops
+// serving -- see forgetPlantedProfile() in extension.js.
+const FAKE_PROFILE_ARN = "arn:aws:codewhisperer:us-east-1:000000000000:profile/KIROAPIKEYIDE";
+
 // A fake profile: Kiro asks once at startup, and without an answer it gets stuck initializing. Relay mode has no real
 // AWS-account concept; a structurally valid placeholder is enough.
 function fakeProfile() {
   return {
-    arn: "arn:aws:codewhisperer:us-east-1:000000000000:profile/KIROAPIKEYIDE",
+    arn: FAKE_PROFILE_ARN,
     profileName: "Kiro Gateway",
     identityDetails: { region: "us-east-1" },
   };
@@ -2186,6 +2193,7 @@ module.exports = {
   // Handlers
   makeRelayKrsHandler,
   makeRelayCpsHandler,
+  fakeProfileArn: () => FAKE_PROFILE_ARN,
   // For the panel
   testRelayConnection,
   fetchRelayUsage,

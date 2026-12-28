@@ -4790,6 +4790,50 @@ function userSettingsPath() {
     return "";
   }
 }
+// Kiro persists the profile it selected to <globalStorage>/kiro.kiroagent/profile.json and replays that ARN on every
+// control-plane and generation request without asking the CPS again. The relay CPS hands out a fake profile, so once
+// the relay has served a window that file holds our placeholder ARN. With the gateway off the IDE talks to the real
+// AWS endpoint, which rejects the ARN with 400 ValidationException -- "Unable to fetch account usage data: 1
+// validation error detected ... at 'profileArn'" -- and chat fails the same way. Remove the file whenever the relay
+// stops serving; only our own placeholder is touched, a real profile is left alone. Without the file Kiro's
+// ProfileArnGuard asks ListAvailableProfiles again on the endpoint now in effect.
+function plantedProfilePath() {
+  try {
+    const root = path.resolve(extContext.globalStorageUri.fsPath, "..");
+    // The folder is named after the kiro-agent extension id; match it loosely instead of hard-casing the casing.
+    for (const name of fsMod.readdirSync(root)) {
+      if (!/^kiro\.kiro-?agent$/i.test(name)) continue;
+      const p = path.join(root, name, "profile.json");
+      if (fsMod.existsSync(p)) return p;
+    }
+  } catch (e) {
+    log("!! 定位 kiro-agent profile.json 失败: " + (e?.message || e));
+  }
+  return "";
+}
+function forgetPlantedProfile() {
+  const file = plantedProfilePath();
+  if (!file) return false;
+  let arn = "";
+  try {
+    arn = String(JSON.parse(fsMod.readFileSync(file, "utf8"))?.arn || "");
+  } catch (e) {
+    log("!! 读取 kiro-agent profile.json 失败: " + (e?.message || e));
+    return false;
+  }
+  if (arn !== relay.fakeProfileArn()) {
+    log("kiro-agent profile.json 不是中转站的占位 profile，保留: " + arn);
+    return false;
+  }
+  try {
+    fsMod.unlinkSync(file);
+  } catch (e) {
+    log("!! 删除中转站占位 profile 失败: " + (e?.message || e));
+    return false;
+  }
+  log("已移除中转站占位 profile，Kiro 会向当前端点重新获取 profile: " + file);
+  return true;
+}
 function parseSettingsJson(raw) {
   const text = String(raw || "").replace(/^\uFEFF/, "");
   const stripped = text
@@ -6976,6 +7020,7 @@ function applyState(opts = {}) {
 let _boundMode = "";
 async function _applyStateImpl(opts = {}) {
   const mode = getMode();
+  const wasRelay = _boundMode === MODE_RELAY;
   const { krs, cps } = activePorts();
   if (isEnabled() && credentialsReady()) {
     // A port change must recreate the listener. Previously the old server was
@@ -7004,6 +7049,9 @@ async function _applyStateImpl(opts = {}) {
     // live "in progress" indicator can't stay stuck.
     if (_statsInflight !== 0) { _statsInflight = 0; pushStatsNow(); }
   }
+  // The relay CPS no longer serves (gateway off, or switched to the official route): drop the placeholder profile it
+  // planted in kiro-agent, otherwise Kiro keeps replaying its ARN to the endpoint now in effect.
+  if (wasRelay && _boundMode !== MODE_RELAY) forgetPlantedProfile();
   const { bound, changed } = await syncEndpoints();
   // The background account sweep follows the switch, the mode, and the key count: stop it when the gateway is off or switched to relay, and do no
   // pointless probing.
