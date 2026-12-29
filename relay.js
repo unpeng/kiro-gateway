@@ -966,6 +966,7 @@ class AnthropicStreamConverter {
     this.sawTool = false;
     this.sawReasoning = false;
     this.stopSent = false;
+    this.upstreamError = ""; // message of the upstream's mid-stream "error" event; "" = none
     this.usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0 };
   }
 
@@ -991,6 +992,13 @@ class AnthropicStreamConverter {
       if (typeof ev.credits === "number" && Number.isFinite(ev.credits) && ev.credits >= 0) {
         out.push({ meteringEvent: { unit: "credit", unitPlural: "credits", usage: ev.credits } });
       }
+      return out;
+    }
+
+    // The upstream failed after it had started answering. The stream has to end with an exception frame, or Kiro takes
+    // the truncated answer (or a half-written tool call) for a complete one.
+    if (ev.type === "error") {
+      this.upstreamError = String(ev.error?.message || ev.error?.type || "upstream error");
       return out;
     }
 
@@ -1578,15 +1586,7 @@ async function handleGenerate(req, res, bodyBuf) {
       return;
     }
     log("!! [中转站/KRS] 连接失败: " + msg);
-    // Explain the error as an assistant reply; that is more useful than a red 500.
-    beginEventStream(res);
-    writeEvent(res, { messageMetadataEvent: { conversationId: convId } });
-    writeEvent(res, {
-      assistantResponseEvent: { content: "❌ 无法连接中转站：" + msg, modelId: upstreamModel },
-    });
-    writeEvent(res, { metadataEvent: { stopReason: "END_TURN" } });
-    res.write(encodeException("InternalServerException", { message: msg }));
-    res.end();
+    sendKiroError(res, 502, "无法连接中转站：" + msg);
     return;
   }
 
@@ -1597,17 +1597,7 @@ async function handleGenerate(req, res, bodyBuf) {
     log("!! [中转站/KRS] 上游 HTTP " + upstream.statusCode + ": " + errText.slice(0, 300));
     endOnce(false);
     if (clientGone()) return;
-    beginEventStream(res);
-    writeEvent(res, { messageMetadataEvent: { conversationId: convId } });
-    writeEvent(res, {
-      assistantResponseEvent: {
-        content: "❌ 上游返回 " + upstream.statusCode + "：\n\n" + errText.slice(0, 800),
-        modelId: upstreamModel,
-      },
-    });
-    writeEvent(res, { metadataEvent: { stopReason: "END_TURN" } });
-    res.write(encodeException("InternalServerException", { message: "Upstream " + upstream.statusCode }));
-    res.end();
+    sendKiroError(res, upstream.statusCode, errText, upstream.headers["retry-after"]);
     return;
   }
 
@@ -1621,6 +1611,40 @@ async function handleGenerate(req, res, bodyBuf) {
   }
   beginEventStream(res);
   await pumpStream(res, upstream.body, convId, upstreamModel, endOnce, payload.length);
+}
+
+// Answer a failed request the way the real runtime endpoint does: an HTTP error with __type, so Kiro's own client
+// retries what is worth retrying, compacts a too-long conversation and shows the rest as an error. An assistant
+// reply carrying the error text would count as a finished turn and Kiro would do none of that.
+function sendKiroError(res, upstreamStatus, errText, retryAfter) {
+  let detail = String(errText || "");
+  try {
+    const j = JSON.parse(detail);
+    detail = String(j?.error?.message || j?.message || detail);
+  } catch {}
+  detail = detail.slice(0, 800);
+
+  let status = 400;
+  let type = "ValidationException";
+  const body = {};
+  if (upstreamStatus === 429) {
+    status = 429;
+    type = "ThrottlingException";
+    const seconds = Number(retryAfter);
+    if (Number.isFinite(seconds) && seconds > 0) body.retryAfterMilliseconds = Math.round(seconds * 1000);
+  } else if (upstreamStatus >= 500 || upstreamStatus === 408) {
+    status = 500;
+    type = "InternalServerException";
+  } else if (upstreamStatus === 400 && /prompt is too long|input is too long|maximum context length|context_length_exceeded|ContextWindowExceeded/i.test(detail)) {
+    body.reason = "CONTENT_LENGTH_EXCEEDS_THRESHOLD";
+  }
+  body.__type = type;
+  body.message = "上游返回 " + upstreamStatus + "：" + detail;
+
+  const headers = { "Content-Type": "application/json", "x-amzn-errortype": type };
+  if (body.retryAfterMilliseconds) headers["retry-after"] = String(retryAfter);
+  res.writeHead(status, headers);
+  res.end(JSON.stringify(body));
 }
 
 // Read the upstream SSE, translate, and write as it arrives. Nothing is written to disk and the whole body is never buffered, so the user sees character-by-character output.
@@ -1646,17 +1670,23 @@ function pumpStream(res, body, convId, modelId, endOnce, inBytes) {
       res.removeListener("close", onClientClose);
       try {
         if (!clientClosed && !res.writableEnded) {
-          for (const ev of converter.flush()) emit(ev);
-          // A dropped socket or a click on Stop must not look like a normal end_turn.
-          if (clean) {
-            for (const ev of converter.finish()) emit(ev);
+          if (converter.upstreamError) {
+            // No flush() here: it would hand Kiro the unfinished tool call to execute.
+            log("!! [中转站/KRS] 上游中途报错: " + converter.upstreamError);
+            res.write(encodeException("InternalServerException", { message: converter.upstreamError }));
+          } else {
+            for (const ev of converter.flush()) emit(ev);
+            // A dropped socket or a click on Stop must not look like a normal end_turn.
+            if (clean) {
+              for (const ev of converter.finish()) emit(ev);
+            }
           }
           res.end();
         }
       } catch {}
       // Tokens come from the upstream's own usage report; the bytes sent back are the fallback when it sent none.
       host.stats.settle({ inBytes, outBytes, usage: converter.usage, credits });
-      endOnce(true);
+      endOnce(!converter.upstreamError);
       resolve();
     };
 
