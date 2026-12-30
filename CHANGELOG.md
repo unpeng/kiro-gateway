@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.1.2 — 2026-12-30
+
+- A window whose gateway is on standby no longer shows the "Today · this machine" card. Those numbers only grow in the window holding the port, so the card is replaced by a line naming that window.
+- When a standby window takes the port over, it carries on from the stats the previous holder saved.
+
 ## 2.1.1 — 2026-12-30
 
 Hardening of the relay route.

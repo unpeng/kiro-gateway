@@ -2,7 +2,7 @@
 	"name": "kiro-gateway",
 	"displayName": "Kiro Gateway",
 	"description": "Route Kiro's built-in chat through an Anthropic-compatible relay.",
-	"version": "2.1.1",
+	"version": "2.1.2",
 	"publisher": "tesbo",
 	"license": "MIT",
 	"repository": {

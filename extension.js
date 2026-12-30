@@ -699,6 +699,8 @@ class ProxyServer {
     // Both kinds of occupancy used to be only one line in the log. The panel could not tell them apart, and the user only saw "port in use"
     // with nowhere to go from there.
     this.state = "idle";
+    // The window name of the holder while standing by; "" when unknown.
+    this.holderWindow = "";
   }
   start() {
     this.stopped = false;
@@ -733,9 +735,13 @@ class ProxyServer {
         this._busy = false;
         if (this.stopped || this.server) return;
         if (holder.sameKind) {
+          const holderWindow = String(holder.info?.window || "");
+          // The retry comes back here every 3 seconds; the panel only needs to hear about a change (it shows the KRS holder).
+          const changed = this.state !== "standby" || (this === krsServer && this.holderWindow !== holderWindow);
           this.state = "standby";
+          this.holderWindow = holderWindow;
           log("[" + this.label + "] 端口 " + port + " 由另一个窗口的网关持有，本窗口待命");
-          if (panelProvider) panelProvider.pushState();
+          if (changed && panelProvider) panelProvider.pushState();
           this._scheduleRetry();
           this._notifyPort();
           return this._reconcileWithHolder(holder.info);
@@ -744,6 +750,10 @@ class ProxyServer {
         if (next) {
           if (!quiet) log("[" + this.label + "] 端口 " + port + (reserved ? " 无权绑定（EACCES）" : " 被无关程序占用") + "，改试 " + next);
           this.port = next;
+          if (this.holderWindow) {
+            this.holderWindow = "";
+            if (panelProvider) panelProvider.pushState();
+          }
           this._tryBind();
           return;
         }
@@ -751,6 +761,7 @@ class ProxyServer {
           log("!! [" + this.label + "] " + this.basePort + " 起的 " + PORT_SCAN + " 个端口都不可用，每 3 秒重试");
         }
         this.state = "conflict";
+        this.holderWindow = "";
         this.port = this.basePort;
         if (panelProvider) panelProvider.pushState();
         this._scheduleRetry();
@@ -772,12 +783,19 @@ class ProxyServer {
       // The port was taken (maybe the first time, or maybe this window took over after the previous holder exited).
       const wasStandby = this.state === "standby";
       this.state = "listening";
+      this.holderWindow = "";
       log("[" + this.label + "] listening on 127.0.0.1:" + port
         + (wasStandby ? "（已从另一个窗口接管）" : ""));
       // Holding the port again, so a later hand-over or stale holder is news again.
       _staleWarned.clear();
       _yieldNoticeShown = false;
       this.yieldAsks = 0;
+      // Stats only grow in the holder; continue from what it last saved, not from what this window read at activation.
+      if (wasStandby && this === krsServer) {
+        if (_statsFlushTimer) { clearTimeout(_statsFlushTimer); _statsFlushTimer = null; }
+        loadStats();
+        ensureToday();
+      }
       if (panelProvider) panelProvider.pushState();
       this._notifyPort();
     });
@@ -875,6 +893,8 @@ class ProxyServer {
   }
   _yieldPort(srv, newer) {
     if (this.stopped || srv !== this.server) return;
+    // Save before the newer holder reads the stats.
+    if (_statsFlushTimer) { clearTimeout(_statsFlushTimer); _statsFlushTimer = null; persistStatsNow(); }
     srv._yielded = true;
     this.server = null;
     this.state = "standby";
@@ -984,6 +1004,7 @@ class ProxyServer {
   stop() {
     this.stopped = true;
     this.state = "idle";
+    this.holderWindow = "";
     if (this.retryTimer) { clearTimeout(this.retryTimer); this.retryTimer = null; }
     if (this.server) { try { this.server.close(); } catch {} this.server = null; }
     if (this.pending) { try { this.pending.close(); } catch {} this.pending = null; }
@@ -1004,6 +1025,10 @@ function gatewayRuntimeState() {
   if (states.every((s) => s === "listening")) return "running";
   if (states.includes("standby")) return "standby";
   return "starting";
+}
+// The window that forwards requests (and counts them) while this one stands by on KRS.
+function gatewayHolderWindow() {
+  return krsServer && krsServer.state === "standby" ? krsServer.holderWindow : "";
 }
 // The panel needs to show which port the problem is on, so report one copy per plane.
 function gatewayPlaneStates() {
@@ -1592,6 +1617,7 @@ class ControlPanelProvider {
       // the window next door doing the forwarding, and the top bar has to say so.
       gateway: gatewayRuntimeState(),
       gatewayPlanes: gatewayPlaneStates(),
+      holderWindow: gatewayHolderWindow(),
       version: currentVersion(),
       releaseDate: currentReleaseDate(),
       repoUrl: REPO_URL,

@@ -14,6 +14,9 @@ import { B as h, r as ref, f as computed, w as watch, l as onMounted, z as onUnm
 // ---------------------------------------------------------------------------
 const EN = {
   "今日 · 本机": "Today · this machine",
+  "本机统计在窗口「": "This machine's stats are in the window \"",
+  "」里，本窗口网关待命。": "\"; this window's gateway is on standby.",
+  "本机统计在持有网关端口的那个窗口里，本窗口网关待命。": "This machine's stats are in the window that holds the gateway port; this window's gateway is on standby.",
   "实时": "Live",
   "进行中 ": "In flight ",
   "0 点起计": "since 00:00",
@@ -90,6 +93,7 @@ const CSS = `
 .kku-title{font-size:12px;font-weight:700;letter-spacing:.4px;color:var(--vscode-descriptionForeground)}
 .kku-head-r{display:inline-flex;align-items:center;gap:8px;font-size:11px;color:var(--vscode-descriptionForeground);white-space:nowrap}
 .kku-sub{font-size:11px;color:var(--vscode-descriptionForeground);margin:-4px 0 10px;display:flex;align-items:center;gap:6px}
+.kku-note{font-size:11px;line-height:1.6;color:var(--vscode-descriptionForeground);margin:0;padding:2px 0;overflow-wrap:anywhere}
 .kku-dot{width:6px;height:6px;border-radius:50%;background:#52c41a;flex:none}
 .kku-sub.on{color:#1677ff}.kku-sub.on .kku-dot{background:#1677ff;animation:kku-pulse 1.1s ease-in-out infinite}
 @keyframes kku-pulse{0%,100%{opacity:1}50%{opacity:.35}}
@@ -225,6 +229,7 @@ function tile(label, value, opts = {}) {
 
 // ---------------------------------------------------------------------------
 // Today on this machine: every request that went through this window's gateway since 00:00 (or since "Reset").
+// Only the window holding the KRS port counts, so a standby window says where the stats are instead.
 // ---------------------------------------------------------------------------
 export const KkToday = {
   name: "KkToday",
@@ -239,6 +244,15 @@ export const KkToday = {
       return Array.from({ length: 24 }, (_, i) => ({ requests: Number(list[i] && list[i].requests) || 0, credits: Number(list[i] && list[i].credits) || 0 }));
     });
     return () => {
+      if ((props.store.gatewayPlanes || {}).krs === "standby") {
+        const holder = props.store.holderWindow;
+        return h("section", { class: "kku-card" }, [
+          h("div", { class: "kku-head" }, [h("span", { class: "kku-title" }, T("今日 · 本机"))]),
+          h("p", { class: "kku-note" }, holder
+            ? T("本机统计在窗口「") + holder + T("」里，本窗口网关待命。")
+            : T("本机统计在持有网关端口的那个窗口里，本窗口网关待命。")),
+        ]);
+      }
       const st = s.value;
       const inflight = Number(st.inflight) || 0;
       const since = Number(st.since) || 0;
