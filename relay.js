@@ -1,10 +1,7 @@
 // ---------------------------------------------------------------------------
-// Relay mode: translate Kiro's CodeWhisperer requests into the Anthropic Messages
+// Relay: translate Kiro's CodeWhisperer requests into the Anthropic Messages
 // API, send them to any compatible relay, then translate the upstream SSE stream in real time back into the AWS
 // event-stream binary frames that Kiro can recognize.
-//
-// Official direct mode (official) is "swap credentials and pass through", with zero protocol translation; relay mode is "protocol translation".
-// The two share the same endpoint-redirection mechanism, but each occupies its own port and they do not interfere.
 //
 // This file deliberately does not require("vscode"): all config reads, logging, and stats instrumentation are injected by extension.js
 // at startup through init(), so the translation layer stays pure and a circular dependency with the main file is avoided.
@@ -29,7 +26,7 @@ let host = {
     requestFailed: () => {},
     requestFinished: () => {},
   },
-  // Fixed prefix/suffix prompts: relay mode reuses that same config from the panel.
+  // Fixed prefix/suffix prompts: the relay reuses that same config from the panel.
   applyPromptPrefs: (buf) => ({ buf, applied: "" }),
 };
 
@@ -122,7 +119,7 @@ function encodeException(exceptionType, payload) {
 }
 
 // Write an intermediate event object out as the corresponding CodeWhisperer frame. The bytes written are returned so the
-// "output token estimate" in the stats lines up with official direct mode.
+// "output token estimate" in the stats can be computed.
 function writeEvent(res, ev) {
   let buf = null;
   if (ev.assistantResponseEvent) {
@@ -277,7 +274,7 @@ async function getJson(urlStr, headers, timeoutMs = PROBE_TIMEOUT_MS) {
   const res = await requestUpstream("GET", urlStr, { Accept: "application/json", ...headers }, undefined, timeoutMs);
   const text = await readBody(res.body);
   if (res.statusCode < 200 || res.statusCode >= 300) {
-    throw new Error("HTTP " + res.statusCode + ": " + text.slice(0, 300));
+    throw new Error("HTTP " + res.statusCode + ": " + redactKey(text).slice(0, 300));
   }
   return JSON.parse(text);
 }
@@ -320,6 +317,14 @@ function relaySiteUrl() {
 
 function relayApiKey() {
   return String(prefs().apiKey || "").trim();
+}
+
+// Replace the relay key in upstream error text before it is logged or shown in Kiro: some relays echo it back.
+// Very short keys are left alone, replacing them would garble ordinary text.
+function redactKey(text) {
+  const s = String(text == null ? "" : text);
+  const key = relayApiKey();
+  return key.length >= 8 ? s.split(key).join("***") : s;
 }
 
 // Whether the relay is fully configured. The panel and the KRS handler both use this to decide whether to prompt the user to fill it in.
@@ -409,7 +414,7 @@ async function fetchRelayModels(force = false) {
         continue;
       }
       if (res.statusCode < 200 || res.statusCode >= 300) {
-        throw new Error("HTTP " + res.statusCode + ": " + text.slice(0, 200));
+        throw new Error("HTTP " + res.statusCode + ": " + redactKey(text).slice(0, 200));
       }
       const models = parseModelList(text);
       if (models.length) {
@@ -629,6 +634,8 @@ function resolveModel(kiroModelId) {
   return kiroModelId;
 }
 
+const isPlainObject = (v) => !!v && typeof v === "object" && !Array.isArray(v);
+
 function parseToolSpec(spec) {
   const ts = spec.toolSpecification || spec;
   let schema;
@@ -739,8 +746,9 @@ function buildAnthropicRequest(req) {
       if (uim.userInputMessageContext?.tools) {
         tools = uim.userInputMessageContext.tools.map((spec) => {
           const { name, description, schema } = parseToolSpec(spec);
-          const input_schema = { type: "object", properties: schema?.properties ?? {} };
-          if (schema?.required) input_schema.required = schema.required;
+          // Pass Kiro's schema through ($defs, anyOf, additionalProperties ...); Anthropic only insists on an object.
+          const input_schema = { ...(isPlainObject(schema) ? schema : {}), type: "object" };
+          if (!isPlainObject(input_schema.properties)) input_schema.properties = {};
           return { name, description, input_schema };
         });
       }
@@ -859,7 +867,6 @@ function applyEffort(body, effort) {
   const mode = getEffortMode();
   if (mode === "off") return;
 
-  body.output_config = { effort };
   if (mode === "auto" || mode === "modelVariant") {
     if (hasEffortVariant(body.model, effort)) {
       body.model = body.model + "-" + effort;
@@ -870,7 +877,9 @@ function applyEffort(body, effort) {
       if (tv) {
         body.model = tv;
         setThinkingBudget(body, budgetForEffort(effort));
+        return;
       }
+      body.output_config = { effort };
       return;
     }
   }
@@ -878,8 +887,30 @@ function applyEffort(body, effort) {
   // and let the relay decide how to handle it. Do not force it into a thinking budget -- for a model that does not support thinking,
   // that would bounce the request straight back. For deterministic behavior, set effortMode explicitly to thinkingBudget.
   if (mode === "thinkingBudget") {
-    setThinkingBudget(body, budgetForEffort(effort));
+    const budget = budgetForEffort(effort);
+    // setThinkingBudget leaves the body alone when the budget does not fit; output_config is then the only carrier.
+    if (Math.min(budget, body.max_tokens - 4096) >= 1024) {
+      setThinkingBudget(body, budget);
+      return;
+    }
   }
+  body.output_config = { effort };
+}
+
+// Cap max_tokens at what the model actually being called can produce. Runs after applyEffort, which may have renamed the
+// model. An unknown limit leaves the configured value.
+function clampMaxTokens(body) {
+  const id = String(body.model || "").toLowerCase();
+  const cap = _modelCache.find((m) => m.id.toLowerCase() === id)?.maxOutputTokens;
+  if (!(cap > 0) || cap >= body.max_tokens) return body;
+  body.max_tokens = cap;
+  if (body.thinking) {
+    const budget = body.thinking.budget_tokens;
+    delete body.thinking;
+    setThinkingBudget(body, budget);
+    if (!body.thinking) log("[中转站/KRS] " + body.model + " 的输出上限 " + cap + " 放不下 thinking 预算，本次关闭 thinking");
+  }
+  return body;
 }
 
 // ---------------------------------------------------------------------------
@@ -967,6 +998,7 @@ class AnthropicStreamConverter {
     this.sawReasoning = false;
     this.stopSent = false;
     this.upstreamError = ""; // message of the upstream's mid-stream "error" event; "" = none
+    this.sawMessageStop = false; // without it the reply is incomplete, however cleanly the stream ended
     this.usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0 };
   }
 
@@ -998,7 +1030,10 @@ class AnthropicStreamConverter {
     // The upstream failed after it had started answering. The stream has to end with an exception frame, or Kiro takes
     // the truncated answer (or a half-written tool call) for a complete one.
     if (ev.type === "error") {
-      this.upstreamError = String(ev.error?.message || ev.error?.type || "upstream error");
+      const message = String(ev.error?.message || ev.error?.type || "upstream error");
+      // After message_stop the reply is already complete.
+      if (this.sawMessageStop) log("!! [中转站/KRS] 回复结束后上游报错（忽略）: " + redactKey(message));
+      else this.upstreamError = message;
       return out;
     }
 
@@ -1108,6 +1143,7 @@ class AnthropicStreamConverter {
     }
 
     if (ev.type === "message_stop") {
+      this.sawMessageStop = true;
       out.push(...this.emitStop(this.fallbackStop()));
       return out;
     }
@@ -1182,23 +1218,10 @@ class AnthropicStreamConverter {
 const CLASSIFIER_SIGN_A = "You are an intent classifier for a language model";
 const CLASSIFIER_SIGN_B = "(chat, do, spec)";
 
-function allUserContents(req) {
-  const state = req?.conversationState;
-  const out = [];
-  for (const item of state?.history || []) {
-    const c = item?.userInputMessage?.content;
-    if (typeof c === "string" && c) out.push(c);
-  }
-  const cur = state?.currentMessage?.userInputMessage?.content;
-  if (typeof cur === "string" && cur) out.push(cur);
-  return out;
-}
-
+// Only the current message counts: a classifier prompt the user pasted earlier sits in the history.
 function findClassifierContent(req) {
-  for (const c of allUserContents(req)) {
-    if (c.includes(CLASSIFIER_SIGN_A) && c.includes(CLASSIFIER_SIGN_B)) return c;
-  }
-  return "";
+  const c = req?.conversationState?.currentMessage?.userInputMessage?.content;
+  return typeof c === "string" && c.includes(CLASSIFIER_SIGN_A) && c.includes(CLASSIFIER_SIGN_B) ? c : "";
 }
 
 function isIntentClassifierRequest(req) {
@@ -1488,7 +1511,7 @@ function handleMcpJsonRpc(res, rawBody) {
 }
 
 async function handleGenerate(req, res, bodyBuf) {
-  // Fixed prefix/suffix prompts are injected before translation, so the behavior matches official direct mode.
+  // Fixed prefix/suffix prompts are injected before translation.
   const injected = host.applyPromptPrefs(bodyBuf);
   if (injected.applied) {
     bodyBuf = injected.buf;
@@ -1529,17 +1552,18 @@ async function handleGenerate(req, res, bodyBuf) {
   const effort = selectedEffort(parsed);
   const anthropicBody = buildAnthropicRequest(parsed);
   applyEffort(anthropicBody, effort);
+  clampMaxTokens(anthropicBody);
   const upstreamModel = anthropicBody.model;
   const payload = JSON.stringify(anthropicBody);
   const targetUrl = resolveApiUrl("/messages");
 
-  // Stats follow the same scheme as official direct mode: request count, input/output volume, and failure count are the same set of numbers on the panel.
-  host.stats.requestStarted(payload.length, "");
+  // Stats: request count, input/output volume, and failure count shown on the panel.
+  host.stats.requestStarted(payload.length);
   let statEnded = false;
   const endOnce = (ok) => {
     if (statEnded) return;
     statEnded = true;
-    if (!ok) host.stats.requestFailed("");
+    if (!ok) host.stats.requestFailed();
     host.stats.requestFinished();
   };
 
@@ -1552,8 +1576,9 @@ async function handleGenerate(req, res, bodyBuf) {
     accept: "text/event-stream",
     "x-client": "kiro-gateway/" + host.version(),
     // Kiro's own conversation id, so the relay can tell conversations apart (session stickiness, per-conversation logs).
-    // Omitted when the request carried none; the gateway accepts ids of at most 64 characters.
-    ...(convId && convId !== "unknown" && convId.length <= 64 ? { "x-session-id": convId } : {}),
+    // Omitted when the request carried none. Only 1-64 visible ASCII characters are sent: the gateway accepts no more, and
+    // Node refuses a header with other characters, which would fail the whole request.
+    ...(convId !== "unknown" && /^[\x21-\x7e]{1,64}$/.test(convId) ? { "x-session-id": convId } : {}),
     // A relay that supports it appends this request's charge to the end of the stream (gateway_usage).
     "x-gateway-usage": "v1",
   };
@@ -1580,11 +1605,13 @@ async function handleGenerate(req, res, bodyBuf) {
   } catch (e) {
     const msg = e?.message || String(e);
     res.removeListener("close", onEarlyClose);
-    endOnce(false);
     if (clientGone()) {
+      // Stop / window reload is not a failure.
+      endOnce(true);
       log("[中转站/KRS] 客户端在上游响应前断开，已取消上游请求 conv=" + convId);
       return;
     }
+    endOnce(false);
     log("!! [中转站/KRS] 连接失败: " + msg);
     sendKiroError(res, 502, "无法连接中转站：" + msg);
     return;
@@ -1594,10 +1621,26 @@ async function handleGenerate(req, res, bodyBuf) {
     let errText = "";
     try { errText = await readBody(upstream.body); } catch (e) { errText = e?.message || String(e); }
     res.removeListener("close", onEarlyClose);
-    log("!! [中转站/KRS] 上游 HTTP " + upstream.statusCode + ": " + errText.slice(0, 300));
-    endOnce(false);
-    if (clientGone()) return;
+    log("!! [中转站/KRS] 上游 HTTP " + upstream.statusCode + ": " + redactKey(errText).slice(0, 300));
+    const gone = clientGone();
+    endOnce(gone);
+    if (gone) return;
     sendKiroError(res, upstream.statusCode, errText, upstream.headers["retry-after"]);
+    return;
+  }
+
+  // A 2xx that is not an event stream (a JSON error body, a web page) would otherwise become an empty reply.
+  const contentType = String(upstream.headers["content-type"] || "");
+  if (!/text\/event-stream/i.test(contentType)) {
+    let errText = "";
+    try { errText = await readBody(upstream.body); } catch (e) { errText = e?.message || String(e); }
+    res.removeListener("close", onEarlyClose);
+    log("!! [中转站/KRS] 上游 HTTP " + upstream.statusCode + " 返回的不是事件流 (" + contentType + "): "
+      + redactKey(errText).slice(0, 300));
+    const gone = clientGone();
+    endOnce(gone);
+    if (gone) return;
+    sendKiroError(res, 502, errText);
     return;
   }
 
@@ -1606,7 +1649,7 @@ async function handleGenerate(req, res, bodyBuf) {
     // The client left between the response headers and here; pumpStream would never see its close event.
     try { upstream.body.destroy(); } catch {}
     log("[中转站/KRS] 客户端在上游响应前断开，已关闭上游连接 conv=" + convId);
-    endOnce(false);
+    endOnce(true);
     return;
   }
   beginEventStream(res);
@@ -1622,7 +1665,7 @@ function sendKiroError(res, upstreamStatus, errText, retryAfter) {
     const j = JSON.parse(detail);
     detail = String(j?.error?.message || j?.message || detail);
   } catch {}
-  detail = detail.slice(0, 800);
+  detail = redactKey(detail).slice(0, 800);
 
   let status = 400;
   let type = "ValidationException";
@@ -1635,7 +1678,8 @@ function sendKiroError(res, upstreamStatus, errText, retryAfter) {
   } else if (upstreamStatus >= 500 || upstreamStatus === 408) {
     status = 500;
     type = "InternalServerException";
-  } else if (upstreamStatus === 400 && /prompt is too long|input is too long|maximum context length|context_length_exceeded|ContextWindowExceeded/i.test(detail)) {
+  } else if (upstreamStatus === 413
+    || (upstreamStatus === 400 && /prompt is too long|input is too long|maximum context length|context_length_exceeded|ContextWindowExceeded/i.test(detail))) {
     body.reason = "CONTENT_LENGTH_EXCEEDS_THRESHOLD";
   }
   body.__type = type;
@@ -1668,25 +1712,28 @@ function pumpStream(res, body, convId, modelId, endOnce, inBytes) {
       if (finished) return;
       finished = true;
       res.removeListener("close", onClientClose);
+      // Complete means the upstream said so (message_stop) without an error before it. A connection that breaks afterwards
+      // (e.g. while gateway_usage is still on the way) lost nothing, and failing it would make Kiro ask and pay again.
+      const complete = converter.sawMessageStop && !converter.upstreamError;
       try {
         if (!clientClosed && !res.writableEnded) {
-          if (converter.upstreamError) {
+          if (!complete) {
             // No flush() here: it would hand Kiro the unfinished tool call to execute.
-            log("!! [中转站/KRS] 上游中途报错: " + converter.upstreamError);
-            res.write(encodeException("InternalServerException", { message: converter.upstreamError }));
+            const message = converter.upstreamError ? redactKey(converter.upstreamError)
+              : clean ? "中转站回复不完整" : "中转站连接中断";
+            log("!! [中转站/KRS] " + (converter.upstreamError ? "上游中途报错: " : "") + message);
+            res.write(encodeException("InternalServerException", { message }));
           } else {
             for (const ev of converter.flush()) emit(ev);
-            // A dropped socket or a click on Stop must not look like a normal end_turn.
-            if (clean) {
-              for (const ev of converter.finish()) emit(ev);
-            }
+            for (const ev of converter.finish()) emit(ev);
           }
           res.end();
         }
       } catch {}
       // Tokens come from the upstream's own usage report; the bytes sent back are the fallback when it sent none.
       host.stats.settle({ inBytes, outBytes, usage: converter.usage, credits });
-      endOnce(!converter.upstreamError);
+      // Stop / window reload is not a failure.
+      endOnce(clientClosed || complete);
       resolve();
     };
 
@@ -1698,16 +1745,19 @@ function pumpStream(res, body, convId, modelId, endOnce, inBytes) {
     };
     res.on("close", onClientClose);
 
+    const processLine = (line) => {
+      if (!line) return;
+      for (const ev of converter.processLine(line)) {
+        if (clientClosed) return;
+        emit(ev);
+      }
+    };
     const processBuffer = () => {
       let idx;
       while ((idx = buffer.indexOf("\n")) !== -1) {
         const line = buffer.slice(0, idx).replace(/\r$/, "");
         buffer = buffer.slice(idx + 1);
-        if (!line) continue;
-        for (const ev of converter.processLine(line)) {
-          if (clientClosed) return;
-          emit(ev);
-        }
+        processLine(line);
       }
     };
 
@@ -1720,7 +1770,14 @@ function pumpStream(res, body, convId, modelId, endOnce, inBytes) {
     });
     body.on("end", () => {
       buffer += decoder.end();
-      try { processBuffer(); } catch {}
+      try {
+        processBuffer();
+        // The last line may come without a newline.
+        processLine(buffer.replace(/\r$/, ""));
+        buffer = "";
+      } catch (e) {
+        log("!! [中转站/KRS] 处理流出错: " + (e?.message || e));
+      }
       done(true);
     });
     body.on("error", (e) => {
@@ -2140,7 +2197,7 @@ async function fetchRelayUsage(force = false) {
 }
 
 function shortErr(e) {
-  const m = String(e?.message || e).replace(/\s+/g, " ").trim();
+  const m = redactKey(e?.message || e).replace(/\s+/g, " ").trim();
   const http = m.match(/^HTTP\s+(\d+)/i);
   if (http) return "HTTP " + http[1];
   return m.length > 60 ? m.slice(0, 57) + "…" : m;
@@ -2168,7 +2225,7 @@ async function testRelayConnection() {
         continue;
       }
       if (res.statusCode < 200 || res.statusCode >= 300) {
-        return { ok: false, status: res.statusCode, ms, message: "HTTP " + res.statusCode + "：" + text.slice(0, 200) };
+        return { ok: false, status: res.statusCode, ms, message: "HTTP " + res.statusCode + "：" + redactKey(text).slice(0, 200) };
       }
       let models = [];
       try { models = parseModelList(text); } catch (e) {
@@ -2234,6 +2291,7 @@ module.exports = {
   invalidateRelayCaches,
   // For unit tests / troubleshooting
   buildAnthropicRequest,
+  clampMaxTokens,
   buildQuota,
   AnthropicStreamConverter,
   encodeEvent,

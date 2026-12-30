@@ -1,8 +1,8 @@
 {
 	"name": "kiro-gateway",
 	"displayName": "Kiro Gateway",
-	"description": "Route Kiro's built-in chat through your own API key, JSON login, or an Anthropic-compatible relay.",
-	"version": "2.0.20",
+	"description": "Route Kiro's built-in chat through an Anthropic-compatible relay.",
+	"version": "2.1.1",
 	"publisher": "tesbo",
 	"license": "MIT",
 	"repository": {
@@ -23,18 +23,35 @@
 	],
 	"keywords": [
 		"kiro",
-		"apikey",
-		"ksk",
-		"json",
 		"gateway",
 		"proxy",
 		"relay",
 		"anthropic"
 	],
 	"activationEvents": [
-		"onStartupFinished",
 		"*"
 	],
+	"capabilities": {
+		"untrustedWorkspaces": {
+			"supported": "limited",
+			"restrictedConfigurations": [
+				"kiroGateway.enabled",
+				"kiroGateway.autoAllow.enabled",
+				"kiroGateway.language",
+				"kiroGateway.relayBaseUrl",
+				"kiroGateway.relayApiKey",
+				"kiroGateway.relayPorts",
+				"kiroGateway.relayMaxTokens",
+				"kiroGateway.relayThinking",
+				"kiroGateway.relayThinkingBudget",
+				"kiroGateway.relayEffortMode",
+				"kiroGateway.relayEffortBudgets",
+				"kiroGateway.relayModelMapping",
+				"kiroGateway.relayInterceptIntentClassifier",
+				"kiroGateway.relayPromptCaching"
+			]
+		}
+	},
 	"main": "./extension.js",
 	"scripts": {
 		"build:webview": "npm --prefix webview-ui install --no-audit --no-fund && npm --prefix webview-ui run build:prod",
@@ -54,28 +71,8 @@
 				"category": "Kiro Gateway"
 			},
 			{
-				"command": "kiroGateway.test",
-				"title": "Test API Key",
-				"category": "Kiro Gateway"
-			},
-			{
 				"command": "kiroGateway.reloadWindow",
 				"title": "Reload Window",
-				"category": "Kiro Gateway"
-			},
-			{
-				"command": "kiroGateway.importJsonFiles",
-				"title": "Import JSON Credential Files",
-				"category": "Kiro Gateway"
-			},
-			{
-				"command": "kiroGateway.switchMode",
-				"title": "Switch Mode (Direct Key / Relay)",
-				"category": "Kiro Gateway"
-			},
-			{
-				"command": "kiroGateway.livenessCheckNow",
-				"title": "Check Key Liveness Now",
 				"category": "Kiro Gateway"
 			},
 			{
@@ -131,120 +128,19 @@
 					}
 				},
 				"kiroGateway.enabled": {
+					"scope": "application",
 					"type": "boolean",
 					"default": false,
 					"description": "%kiroGateway.nls.43%"
 				},
-				"kiroGateway.apiKeys": {
-					"type": "array",
-					"items": {
-						"type": "string"
-					},
-					"default": [],
-					"description": "%kiroGateway.nls.44%"
-				},
-				"kiroGateway.activeApiKey": {
-					"type": "string",
-					"default": "",
-					"description": "%kiroGateway.nls.45%"
-				},
-				"kiroGateway.apiKey": {
-					"type": "string",
-					"default": "",
-					"description": "%kiroGateway.nls.46%"
-				},
-				"kiroGateway.region": {
-					"type": "string",
-					"default": "us-east-1",
-					"description": "%kiroGateway.nls.47%"
-				},
-				"kiroGateway.ports": {
-					"type": "object",
-					"default": {
-						"krs": 19820,
-						"cps": 19821
-					},
-					"description": "%kiroGateway.nls.48%"
-				},
-				"kiroGateway.livenessCheckEnabled": {
-					"type": "boolean",
-					"default": false,
-					"description": "%kiroGateway.nls.2%"
-				},
-				"kiroGateway.livenessCheckIntervalSec": {
-					"type": "number",
-					"default": 60,
-					"description": "%kiroGateway.nls.3%"
-				},
-				"kiroGateway.livenessRealCheckPerKeyIntervalSec": {
-					"type": "number",
-					"default": 60,
-					"description": "%kiroGateway.nls.4%"
-				},
-				"kiroGateway.autoDeleteOnDead": {
-					"type": "boolean",
-					"default": true,
-					"description": "%kiroGateway.nls.5%"
-				},
 				"kiroGateway.autoAllow.enabled": {
+					"scope": "application",
 					"type": "boolean",
 					"default": false,
 					"description": "%kiroGateway.nls.6%"
 				},
-				"kiroGateway.preferredEndpoint": {
-					"type": "string",
-					"enum": [
-						"krs",
-						"q"
-					],
-					"enumDescriptions": [
-						"%kiroGateway.nls.8%",
-						"%kiroGateway.nls.9%"
-					],
-					"default": "krs",
-					"description": "%kiroGateway.nls.7%"
-				},
-				"kiroGateway.endpointFallback": {
-					"type": "boolean",
-					"default": true,
-					"description": "%kiroGateway.nls.10%"
-				},
-				"kiroGateway.endpointCooldownMs": {
-					"type": "number",
-					"default": 5000,
-					"description": "%kiroGateway.nls.11%"
-				},
-				"kiroGateway.endpointRounds": {
-					"type": "number",
-					"default": 2,
-					"description": "%kiroGateway.nls.12%"
-				},
-				"kiroGateway.endpointRoundDelayMs": {
-					"type": "number",
-					"default": 1500,
-					"description": "%kiroGateway.nls.13%"
-				},
-				"kiroGateway.throttleRetryForever": {
-					"type": "boolean",
-					"default": true,
-					"description": "%kiroGateway.nls.14%"
-				},
-				"kiroGateway.throttleBackoffCapMs": {
-					"type": "number",
-					"default": 30000,
-					"description": "%kiroGateway.nls.15%"
-				},
-				"kiroGateway.serverErrorRetry": {
-					"type": "boolean",
-					"default": true,
-					"description": "%kiroGateway.nls.16%"
-				},
-				"kiroGateway.serverErrorRetryMax": {
-					"type": "number",
-					"default": 5,
-					"description": "%kiroGateway.nls.17%"
-				},
 				"kiroGateway.language": {
+					"scope": "application",
 					"type": "string",
 					"enum": ["auto", "zh", "en"],
 					"enumDescriptions": [
@@ -255,30 +151,20 @@
 					"default": "auto",
 					"description": "%kiroGateway.nls.49%"
 				},
-				"kiroGateway.mode": {
-					"type": "string",
-					"enum": [
-						"official",
-						"relay"
-					],
-					"enumDescriptions": [
-						"%kiroGateway.nls.19%",
-						"%kiroGateway.nls.20%"
-					],
-					"default": "official",
-					"description": "%kiroGateway.nls.18%"
-				},
 				"kiroGateway.relayBaseUrl": {
+					"scope": "application",
 					"type": "string",
 					"default": "",
 					"description": "%kiroGateway.nls.21%"
 				},
 				"kiroGateway.relayApiKey": {
+					"scope": "application",
 					"type": "string",
 					"default": "",
 					"description": "%kiroGateway.nls.22%"
 				},
 				"kiroGateway.relayPorts": {
+					"scope": "application",
 					"type": "object",
 					"default": {
 						"krs": 19830,
@@ -287,11 +173,13 @@
 					"description": "%kiroGateway.nls.23%"
 				},
 				"kiroGateway.relayMaxTokens": {
+					"scope": "application",
 					"type": "number",
 					"default": 32000,
 					"description": "%kiroGateway.nls.24%"
 				},
 				"kiroGateway.relayThinking": {
+					"scope": "application",
 					"type": "string",
 					"enum": [
 						"auto",
@@ -307,11 +195,13 @@
 					"description": "%kiroGateway.nls.25%"
 				},
 				"kiroGateway.relayThinkingBudget": {
+					"scope": "application",
 					"type": "number",
 					"default": 8192,
 					"description": "%kiroGateway.nls.29%"
 				},
 				"kiroGateway.relayEffortMode": {
+					"scope": "application",
 					"type": "string",
 					"enum": [
 						"auto",
@@ -329,6 +219,7 @@
 					"description": "%kiroGateway.nls.30%"
 				},
 				"kiroGateway.relayEffortBudgets": {
+					"scope": "application",
 					"type": "object",
 					"default": {
 						"low": 2048,
@@ -340,16 +231,19 @@
 					"description": "%kiroGateway.nls.35%"
 				},
 				"kiroGateway.relayModelMapping": {
+					"scope": "application",
 					"type": "object",
 					"default": {},
 					"description": "%kiroGateway.nls.37%"
 				},
 				"kiroGateway.relayInterceptIntentClassifier": {
+					"scope": "application",
 					"type": "boolean",
 					"default": true,
 					"description": "%kiroGateway.nls.38%"
 				},
 				"kiroGateway.relayPromptCaching": {
+					"scope": "application",
 					"type": "string",
 					"enum": [
 						"auto",

@@ -1,4 +1,22 @@
 # Changelog
+
+## 2.1.1 — 2026-12-30
+
+Hardening of the relay route.
+
+- Settings are read from user settings only. `kiroGateway.*` values in workspace or folder settings are ignored, so a repository cannot change the relay address or switch auto-allow on.
+- A port held by an unrelated program, or reserved by Windows, no longer leaves the gateway stuck: each plane tries the next port up (up to 20, counted from the configured one), and Kiro's endpoints point at the port actually in use. Only endpoints on those ports are treated as the gateway's own; other local endpoints you set are left alone.
+- The local proxy refuses requests from browser pages: anything with an `Origin` header, or a `Host` other than `127.0.0.1`, `localhost` or `[::1]` on its own port, gets 403.
+- A reply that is cut off (the connection drops, or the stream ends without `message_stop`) is now an error that Kiro retries, instead of being shown as a finished answer with a half-written tool call. Stopping a request yourself is not counted as a failure.
+- Upstream errors: a 2xx answer that is not an event stream is reported as an error, 413 makes Kiro compact the conversation, and the relay key is masked in error text and logs.
+- Request translation: `max_tokens` is capped at the model's output limit, tool schemas are passed through unchanged, `output_config` is sent only when the effort level is not already applied through a variant model or a thinking budget, and only the current message is checked for intent classification. A conversation id that cannot go into a header no longer fails the request.
+- A placeholder profile is removed whenever the gateway is not serving, an unanswered reload notification no longer blocks later changes, and turning auto-allow off removes only the rule the plugin wrote.
+## 2.1.0 — 2026-12-30
+
+The API key direct route has been removed; the relay is the only route. Its keys and JSON credentials, failover, liveness checks, automatic refill, region detection, panel pages, the `apiKeys`, `mode`, `region`, `ports`, liveness and endpoint settings, and the Test API Key, Import JSON Credential Files, Switch Mode and Check Key Liveness Now commands are gone with it. The pinned prompts are now on the relay's Settings tab.
+
+When the gateway is on but no relay is configured, it now restores the official endpoints, so Kiro is not left pointing at a local port nothing listens on. Only endpoints that point at this machine are restored; endpoints you set yourself are left alone. The Settings tab also shows the extension's registry status again.
+
 ## 2.0.20 — 2026-12-29
 Errors on the relay route now reach Kiro as errors, so Kiro's own retry and compaction work. A relay that answered with a non-2xx status, or could not be reached, was turned into an assistant reply ("❌ …") that ended the turn normally. It is now returned the way the real endpoint does it: 429 as ThrottlingException with the relay's Retry-After, 5xx, 408 and connection failures as InternalServerException (both retried by Kiro), a too-long prompt as ValidationException with CONTENT_LENGTH_EXCEEDS_THRESHOLD (Kiro compacts), and any other 4xx as ValidationException with the relay's message. An error event in the middle of a reply used to be ignored, so a truncated answer or a half-written tool call looked complete; the stream now ends with an exception and the unfinished tool call is not handed to Kiro.
 ## 2.0.19 — 2026-12-27

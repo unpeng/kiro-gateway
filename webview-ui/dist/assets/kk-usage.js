@@ -6,7 +6,7 @@
 //   B createVNode · r ref · f computed · w watch · l onMounted · z onUnmounted
 //
 // Each card takes the panel store as `store` and reads it directly: store.stats (pushed by the host on every request and
-// pulled every 5 s), store.relayUsage (the answer to fetchRelayUsage) and store.mode (the route that is live).
+// pulled every 5 s), store.relayUsage (the answer to fetchRelayUsage).
 import { B as h, r as ref, f as computed, w as watch, l as onMounted, z as onUnmounted } from "./vendor-vue-B4qPHn7c-20260808142753.js";
 
 // ---------------------------------------------------------------------------
@@ -25,12 +25,10 @@ const EN = {
   "失败 ": "failed ",
   "积分": "Credits",
   "网关结算": "from the relay",
-  "按倍率": "by rate",
   "中转站未报": "not reported",
   "输入 tokens": "Input tokens",
   "输出 tokens": "Output tokens",
   "缓存命中 ": "cached ",
-  "估算": "estimated",
   "按小时 · 积分": "Credits by hour",
   "按小时 · 请求": "Requests by hour",
   "最高 ": "peak ",
@@ -236,7 +234,6 @@ export const KkToday = {
     const confirming = ref(false);
     const now = useNow(60000);
     const s = computed(() => props.store.stats || {});
-    const relayMode = computed(() => props.store.mode === "relay");
     const hours = computed(() => {
       const list = Array.isArray(s.value.hours) ? s.value.hours : [];
       return Array.from({ length: 24 }, (_, i) => ({ requests: Number(list[i] && list[i].requests) || 0, credits: Number(list[i] && list[i].credits) || 0 }));
@@ -270,12 +267,12 @@ export const KkToday = {
         h("i", { class: "kku-dot" }),
         (inflight > 0 ? T("进行中 ") + inflight : T("实时")) + " · " + sinceText,
       ]);
-      const creditSub = relayMode.value ? (Number(st.credits) > 0 ? T("网关结算") : T("中转站未报")) : T("按倍率");
+      const creditSub = Number(st.credits) > 0 ? T("网关结算") : T("中转站未报");
       const grid = h("div", { class: "kku-grid" }, [
         tile(T("请求"), count(st.requests), { sub: errors > 0 ? T("失败 ") + count(errors) : "", bad: errors > 0 }),
         tile(T("积分"), credits2(Number(st.credits)), { spend: true, sub: creditSub }),
-        tile(T("输入 tokens"), compact(st.inTokens), { sub: cache > 0 ? T("缓存命中 ") + compact(cache) : relayMode.value ? "" : T("估算") }),
-        tile(T("输出 tokens"), compact(st.outTokens), { sub: relayMode.value ? "" : T("估算") }),
+        tile(T("输入 tokens"), compact(st.inTokens), { sub: cache > 0 ? T("缓存命中 ") + compact(cache) : "" }),
+        tile(T("输出 tokens"), compact(st.outTokens)),
       ]);
       const chartHead = h("div", { class: "kku-chart-h" }, [
         h("span", null, byCredits ? T("按小时 · 积分") : T("按小时 · 请求")),
